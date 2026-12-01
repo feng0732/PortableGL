@@ -41,6 +41,7 @@ PGLDEF void glBlendEquationSeparatei(GLuint buf, GLenum modeRGB, GLenum modeAlph
 PGLDEF void glBlendColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 PGLDEF void glClear(GLbitfield mask);
 PGLDEF void glProvokingVertex(GLenum provokeMode);
+PGLDEF void glPrimitiveRestartIndex(GLuint index);
 PGLDEF void glEnable(GLenum cap);
 PGLDEF void glDisable(GLenum cap);
 PGLDEF void glEnablei(GLenum cap, GLuint index);

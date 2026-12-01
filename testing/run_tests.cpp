@@ -54,6 +54,7 @@ glContext the_Context;
 #include "glinstanceid.cpp"
 #include "baseinstance.cpp"
 #include "multidraw.cpp"
+#include "primitive_restart.c"
 #include "color_masking.c"
 #include "test_fbo.cpp"
 #include "test_mipmap.cpp"
@@ -241,6 +242,13 @@ pgl_test test_suite[] =
 
 	{ "multidraw_arrays", test_multidraw, 0 },
 	{ "multidraw_elements", test_multidraw, 1 },
+
+	{ "prim_restart_strip", primitive_restart, 0 },
+	{ "prim_restart_fan", primitive_restart, 1 },
+	{ "prim_restart_lines", primitive_restart, 2 },
+	{ "prim_restart_instanced", primitive_restart, 3 },
+	{ "prim_restart_chunk", primitive_restart, 4 },
+	{ "prim_restart_disabled", primitive_restart, 5 },
 
 	{ "color_masking", color_masking },
 

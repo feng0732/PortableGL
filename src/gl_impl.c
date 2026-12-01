@@ -234,6 +234,8 @@ PGLDEF GLboolean init_glContext(glContext* context, pix_t** back, GLsizei w, GLs
 	c->poly_offset_fill = GL_FALSE;
 	c->scissor_test = GL_FALSE;
 	c->cube_map_seamless = GL_FALSE;
+	c->primitive_restart = GL_FALSE;
+	c->restart_index = 0;
 
 #ifndef PGL_NO_STENCIL
 	c->clear_stencil = 0;
@@ -2159,7 +2161,7 @@ PGLDEF void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLen
 		return;
 
 	for (GLsizei instance = 0; instance < instancecount; ++instance) {
-		run_pipeline(mode, indices, count, instance, baseinstance, GL_TRUE);
+		run_pipeline(mode, indices, count, instance, baseinstance, type);
 	}
 }
 
@@ -2373,6 +2375,9 @@ PGLDEF void glEnable(GLenum cap)
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS:
 		c->cube_map_seamless = GL_TRUE;
 		break;
+	case GL_PRIMITIVE_RESTART:
+		c->primitive_restart = GL_TRUE;
+		break;
 	default:
 		PGL_SET_ERR(GL_INVALID_ENUM);
 	}
@@ -2427,6 +2432,9 @@ PGLDEF void glDisable(GLenum cap)
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS:
 		c->cube_map_seamless = GL_FALSE;
 		break;
+	case GL_PRIMITIVE_RESTART:
+		c->primitive_restart = GL_FALSE;
+		break;
 	default:
 		PGL_SET_ERR(GL_INVALID_ENUM);
 	}
@@ -2448,6 +2456,7 @@ PGLDEF GLboolean glIsEnabled(GLenum cap)
 	case GL_POLYGON_OFFSET_FILL: return c->poly_offset_fill;
 	case GL_SCISSOR_TEST: return c->scissor_test;
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS: return c->cube_map_seamless;
+	case GL_PRIMITIVE_RESTART: return c->primitive_restart;
 	case GL_DEBUG_OUTPUT: return c->dbg_output;
 	case GL_DEBUG_OUTPUT_SYNCHRONOUS: return c->dbg_output_sync;
 #ifndef PGL_NO_STENCIL
@@ -2495,6 +2504,7 @@ PGLDEF void glGetBooleanv(GLenum pname, GLboolean* data)
 	case GL_POLYGON_OFFSET_FILL:  *data = c->poly_offset_fill; break;
 	case GL_SCISSOR_TEST:         *data = c->scissor_test;     break;
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS: *data = c->cube_map_seamless; break;
+	case GL_PRIMITIVE_RESTART:        *data = c->primitive_restart;  break;
 	case GL_DEBUG_OUTPUT:             *data = c->dbg_output; break;
 	case GL_DEBUG_OUTPUT_SYNCHRONOUS: *data = c->dbg_output_sync; break;
 #ifndef PGL_NO_STENCIL
@@ -2576,6 +2586,7 @@ PGLDEF void glGetIntegerv(GLenum pname, GLint* data)
 	case GL_DEPTH_FUNC:                data[0] = c->depth_func; break;
 	case GL_POINT_SPRITE_COORD_ORIGIN: data[0] = c->point_spr_origin; break;
 	case GL_PROVOKING_VERTEX:          data[0] = c->provoking_vert; break;
+	case GL_PRIMITIVE_RESTART_INDEX:   data[0] = (GLint)c->restart_index; break;
 
 	case GL_MAX_TEXTURE_SIZE:         data[0] = PGL_MAX_TEXTURE_SIZE;         break;
 	case GL_MAX_3D_TEXTURE_SIZE:      data[0] = PGL_MAX_3D_TEXTURE_SIZE;      break;
@@ -2737,6 +2748,11 @@ PGLDEF void glProvokingVertex(GLenum provokeMode)
 	PGL_ERR((provokeMode != GL_FIRST_VERTEX_CONVENTION && provokeMode != GL_LAST_VERTEX_CONVENTION), GL_INVALID_ENUM);
 
 	c->provoking_vert = provokeMode;
+}
+
+PGLDEF void glPrimitiveRestartIndex(GLuint index)
+{
+	c->restart_index = index;
 }
 
 

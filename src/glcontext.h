@@ -61,6 +61,7 @@ typedef struct glContext
 	GLboolean poly_offset_fill;
 	GLboolean scissor_test;
 	GLboolean cube_map_seamless; // GL_TEXTURE_CUBE_MAP_SEAMLESS; LINEAR cube filter only
+	GLboolean primitive_restart;
 
 #ifndef PGL_DISABLE_COLOR_MASK
 	GLboolean color_writemask[GL_MAX_DRAW_BUFFERS][4];
@@ -103,6 +104,8 @@ typedef struct glContext
 	GLenum depth_func;
 	GLenum point_spr_origin;
 	GLenum provoking_vert;
+
+	GLuint restart_index;
 
 	GLfloat poly_factor;
 	GLfloat poly_units;

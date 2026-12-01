@@ -6,7 +6,7 @@ static int fragment_processing(int x, int y, float z);
 static void draw_pixel(vec4 cf, int x, int y, float z, int do_frag_processing);
 // MRT-aware: depth/stencil once, then write gl_FragColor or gl_FragData[] to draw buffers
 static void draw_fragment(Shader_Builtins* b, int x, int y, int do_frag_processing);
-static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLboolean use_elements);
+static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements);
 
 static float calc_poly_offset(vec3 hp0, vec3 hp1, vec3 hp2);
 
@@ -366,7 +366,9 @@ static void draw_point(glVertex* vert, float poly_offset)
 	}
 }
 
-static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLboolean use_elements)
+// Runs one uninterrupted index/vertex range.  run_pipeline() splits element
+// draws at primitive restart indices and calls this once per sequence.
+static void pgl_run_pipeline_range(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements)
 {
 	GLsizei i;
 
@@ -405,6 +407,48 @@ static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsi
 	} else if (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) {
 		pgl_assemble_tris(mode, count);
 	}
+}
+
+static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements)
+{
+	// Primitive restart: an index equal to restart_index ends the current
+	// primitive sequence and starts a new one, exactly as if each sequence
+	// were drawn with its own command.  Restart indices are never passed to
+	// the vertex stage, so they cause no attribute reads or shader runs.
+	if (use_elements && c->primitive_restart) {
+		GLuint elem_buffer = c->vertex_arrays.a[c->cur_vertex_array].element_buffer;
+		const GLvoid* idx_mem = indices;
+		GLsizei esz, start, i;
+		GLuint restart = c->restart_index;
+
+		if (c->bound_buffers[GL_ELEMENT_ARRAY_BUFFER-GL_ARRAY_BUFFER])
+			idx_mem = c->buffers.a[elem_buffer].data + (GLsizeiptr)indices;
+
+		esz = (use_elements == GL_UNSIGNED_BYTE) ? 1 :
+		      (use_elements == GL_UNSIGNED_SHORT) ? 2 : 4;
+
+		start = 0;
+		for (i = 0; i <= count; ++i) {
+			GLuint idx = restart;  // i == count flushes the last sequence
+			if (i < count) {
+				if (esz == 1)
+					idx = ((const GLubyte*)idx_mem)[i];
+				else if (esz == 2)
+					idx = ((const GLushort*)idx_mem)[i];
+				else
+					idx = ((const GLuint*)idx_mem)[i];
+			}
+			if (idx == restart) {
+				if (i > start) {
+					pgl_run_pipeline_range(mode, (GLvoid*)((GLsizeiptr)indices + (GLsizeiptr)start * esz),
+					                       i - start, instance, base_instance, use_elements);
+				}
+				start = i + 1;
+			}
+		}
+		return;
+	}
+	pgl_run_pipeline_range(mode, indices, count, instance, base_instance, use_elements);
 }
 
 

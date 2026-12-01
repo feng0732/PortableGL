@@ -3084,6 +3084,7 @@ enum
 	GL_SCISSOR_TEST,
 	GL_STENCIL_TEST,
 	GL_TEXTURE_CUBE_MAP_SEAMLESS,
+	GL_PRIMITIVE_RESTART,
 
 	//provoking vertex
 	GL_FIRST_VERTEX_CONVENTION,
@@ -3197,6 +3198,7 @@ enum
 	GL_DEPTH_FUNC,
 	//GL_POINT_SPRITE_COORD_ORIGIN,
 	GL_PROVOKING_VERTEX,
+	GL_PRIMITIVE_RESTART_INDEX,
 
 	GL_POLYGON_MODE,
 
@@ -4040,6 +4042,7 @@ typedef struct glContext
 	GLboolean poly_offset_fill;
 	GLboolean scissor_test;
 	GLboolean cube_map_seamless; // GL_TEXTURE_CUBE_MAP_SEAMLESS; LINEAR cube filter only
+	GLboolean primitive_restart;
 
 #ifndef PGL_DISABLE_COLOR_MASK
 	GLboolean color_writemask[GL_MAX_DRAW_BUFFERS][4];
@@ -4082,6 +4085,8 @@ typedef struct glContext
 	GLenum depth_func;
 	GLenum point_spr_origin;
 	GLenum provoking_vert;
+
+	GLuint restart_index;
 
 	GLfloat poly_factor;
 	GLfloat poly_units;
@@ -4324,6 +4329,7 @@ PGLDEF void glBlendEquationSeparatei(GLuint buf, GLenum modeRGB, GLenum modeAlph
 PGLDEF void glBlendColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 PGLDEF void glClear(GLbitfield mask);
 PGLDEF void glProvokingVertex(GLenum provokeMode);
+PGLDEF void glPrimitiveRestartIndex(GLuint index);
 PGLDEF void glEnable(GLenum cap);
 PGLDEF void glDisable(GLenum cap);
 PGLDEF void glEnablei(GLenum cap, GLuint index);
@@ -7474,7 +7480,7 @@ static int fragment_processing(int x, int y, float z);
 static void draw_pixel(vec4 cf, int x, int y, float z, int do_frag_processing);
 // MRT-aware: depth/stencil once, then write gl_FragColor or gl_FragData[] to draw buffers
 static void draw_fragment(Shader_Builtins* b, int x, int y, int do_frag_processing);
-static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLboolean use_elements);
+static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements);
 
 static float calc_poly_offset(vec3 hp0, vec3 hp1, vec3 hp2);
 
@@ -7834,7 +7840,9 @@ static void draw_point(glVertex* vert, float poly_offset)
 	}
 }
 
-static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLboolean use_elements)
+// Runs one uninterrupted index/vertex range.  run_pipeline() splits element
+// draws at primitive restart indices and calls this once per sequence.
+static void pgl_run_pipeline_range(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements)
 {
 	GLsizei i;
 
@@ -7873,6 +7881,48 @@ static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsi
 	} else if (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) {
 		pgl_assemble_tris(mode, count);
 	}
+}
+
+static void run_pipeline(GLenum mode, const GLvoid* indices, GLsizei count, GLsizei instance, GLuint base_instance, GLenum use_elements)
+{
+	// Primitive restart: an index equal to restart_index ends the current
+	// primitive sequence and starts a new one, exactly as if each sequence
+	// were drawn with its own command.  Restart indices are never passed to
+	// the vertex stage, so they cause no attribute reads or shader runs.
+	if (use_elements && c->primitive_restart) {
+		GLuint elem_buffer = c->vertex_arrays.a[c->cur_vertex_array].element_buffer;
+		const GLvoid* idx_mem = indices;
+		GLsizei esz, start, i;
+		GLuint restart = c->restart_index;
+
+		if (c->bound_buffers[GL_ELEMENT_ARRAY_BUFFER-GL_ARRAY_BUFFER])
+			idx_mem = c->buffers.a[elem_buffer].data + (GLsizeiptr)indices;
+
+		esz = (use_elements == GL_UNSIGNED_BYTE) ? 1 :
+		      (use_elements == GL_UNSIGNED_SHORT) ? 2 : 4;
+
+		start = 0;
+		for (i = 0; i <= count; ++i) {
+			GLuint idx = restart;  // i == count flushes the last sequence
+			if (i < count) {
+				if (esz == 1)
+					idx = ((const GLubyte*)idx_mem)[i];
+				else if (esz == 2)
+					idx = ((const GLushort*)idx_mem)[i];
+				else
+					idx = ((const GLuint*)idx_mem)[i];
+			}
+			if (idx == restart) {
+				if (i > start) {
+					pgl_run_pipeline_range(mode, (GLvoid*)((GLsizeiptr)indices + (GLsizeiptr)start * esz),
+					                       i - start, instance, base_instance, use_elements);
+				}
+				start = i + 1;
+			}
+		}
+		return;
+	}
+	pgl_run_pipeline_range(mode, indices, count, instance, base_instance, use_elements);
 }
 
 
@@ -12174,6 +12224,8 @@ PGLDEF GLboolean init_glContext(glContext* context, pix_t** back, GLsizei w, GLs
 	c->poly_offset_fill = GL_FALSE;
 	c->scissor_test = GL_FALSE;
 	c->cube_map_seamless = GL_FALSE;
+	c->primitive_restart = GL_FALSE;
+	c->restart_index = 0;
 
 #ifndef PGL_NO_STENCIL
 	c->clear_stencil = 0;
@@ -14099,7 +14151,7 @@ PGLDEF void glDrawElementsInstancedBaseInstance(GLenum mode, GLsizei count, GLen
 		return;
 
 	for (GLsizei instance = 0; instance < instancecount; ++instance) {
-		run_pipeline(mode, indices, count, instance, baseinstance, GL_TRUE);
+		run_pipeline(mode, indices, count, instance, baseinstance, type);
 	}
 }
 
@@ -14313,6 +14365,9 @@ PGLDEF void glEnable(GLenum cap)
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS:
 		c->cube_map_seamless = GL_TRUE;
 		break;
+	case GL_PRIMITIVE_RESTART:
+		c->primitive_restart = GL_TRUE;
+		break;
 	default:
 		PGL_SET_ERR(GL_INVALID_ENUM);
 	}
@@ -14367,6 +14422,9 @@ PGLDEF void glDisable(GLenum cap)
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS:
 		c->cube_map_seamless = GL_FALSE;
 		break;
+	case GL_PRIMITIVE_RESTART:
+		c->primitive_restart = GL_FALSE;
+		break;
 	default:
 		PGL_SET_ERR(GL_INVALID_ENUM);
 	}
@@ -14388,6 +14446,7 @@ PGLDEF GLboolean glIsEnabled(GLenum cap)
 	case GL_POLYGON_OFFSET_FILL: return c->poly_offset_fill;
 	case GL_SCISSOR_TEST: return c->scissor_test;
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS: return c->cube_map_seamless;
+	case GL_PRIMITIVE_RESTART: return c->primitive_restart;
 	case GL_DEBUG_OUTPUT: return c->dbg_output;
 	case GL_DEBUG_OUTPUT_SYNCHRONOUS: return c->dbg_output_sync;
 #ifndef PGL_NO_STENCIL
@@ -14435,6 +14494,7 @@ PGLDEF void glGetBooleanv(GLenum pname, GLboolean* data)
 	case GL_POLYGON_OFFSET_FILL:  *data = c->poly_offset_fill; break;
 	case GL_SCISSOR_TEST:         *data = c->scissor_test;     break;
 	case GL_TEXTURE_CUBE_MAP_SEAMLESS: *data = c->cube_map_seamless; break;
+	case GL_PRIMITIVE_RESTART:        *data = c->primitive_restart;  break;
 	case GL_DEBUG_OUTPUT:             *data = c->dbg_output; break;
 	case GL_DEBUG_OUTPUT_SYNCHRONOUS: *data = c->dbg_output_sync; break;
 #ifndef PGL_NO_STENCIL
@@ -14516,6 +14576,7 @@ PGLDEF void glGetIntegerv(GLenum pname, GLint* data)
 	case GL_DEPTH_FUNC:                data[0] = c->depth_func; break;
 	case GL_POINT_SPRITE_COORD_ORIGIN: data[0] = c->point_spr_origin; break;
 	case GL_PROVOKING_VERTEX:          data[0] = c->provoking_vert; break;
+	case GL_PRIMITIVE_RESTART_INDEX:   data[0] = (GLint)c->restart_index; break;
 
 	case GL_MAX_TEXTURE_SIZE:         data[0] = PGL_MAX_TEXTURE_SIZE;         break;
 	case GL_MAX_3D_TEXTURE_SIZE:      data[0] = PGL_MAX_3D_TEXTURE_SIZE;      break;
@@ -14677,6 +14738,11 @@ PGLDEF void glProvokingVertex(GLenum provokeMode)
 	PGL_ERR((provokeMode != GL_FIRST_VERTEX_CONVENTION && provokeMode != GL_LAST_VERTEX_CONVENTION), GL_INVALID_ENUM);
 
 	c->provoking_vert = provokeMode;
+}
+
+PGLDEF void glPrimitiveRestartIndex(GLuint index)
+{
+	c->restart_index = index;
 }
 
 

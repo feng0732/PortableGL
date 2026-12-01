@@ -36,6 +36,7 @@ glBlendEquationSeparatei
 glBlendColor
 glClear
 glProvokingVertex
+glPrimitiveRestartIndex
 glEnable
 glDisable
 glEnablei
