@@ -66,11 +66,32 @@ cp test_output/mipmap_*_RGB565.png expected_output/
 - **λ ≤ 0** → base + **MAG_FILTER** (auto, Lod, Grad, cubemap).
 - **λ > 0** → **MIN_FILTER** (mip pick + within-level NEAREST/LINEAR).
 
-### Auto LOD (2B)
+### Auto LOD (per-fragment 2×2 quad)
 
-- `glDraw*` fill sets `c->mip_uv_per_px` from the **first two consecutive
-  non-FLAT floats** in `vs_output`.
-- Std tex-replace shader puts UV first (required for auto LOD).
+- The normal `glDraw*` triangle fill (`draw_triangle_fill`) drives a
+  per-fragment quad derivative session in `c->quad`: each aligned 2×2 screen
+  quad is first evaluated for all four lanes in **capture mode**; every
+  automatic `texture1D/2D/texture_cubemap` call records its exact coordinate
+  arguments per lane and per call ordinal.  The real fragment run then gets
+  λ from finite differences of the matching call's four coordinates
+  (`pgl_quad_lod_1d/2d`, `pgl_quad_grad_cube` in `src/gl_glsl.c`).
+- Derivatives are of the **actual sampler arguments**, so FS-side coordinate
+  transforms (UV × scale, projections, …) are included, and LOD varies
+  across a perspective ground within one triangle pair.  No vertex-attribute
+  / `vs_output` ordering convention is involved.  Each call ordinal has its
+  own grid slot, so multiple samples in one fragment never share LOD state.
+- `texture*Lod` / `texture*Grad` never touch the quad session and keep the
+  caller-given meaning.
+- The Phase 2B `c->mip_uv_per_px` first-non-FLAT-pair edge scale is now only
+  the **fallback**: the quad capture samples, points/lines,
+  `pgl_draw_geometry_raw`, direct `texture2D()` outside a draw, and incomplete
+  quad grids (divergent branches).  The std tex-replace shader still puts UV
+  first, which the fallback understands.
+- Standalone feature check: `testing/test_mipmap_quad.c`
+  (`gcc -std=c99 -I.. test_mipmap_quad.c -lm -o /tmp/q && /tmp/q`);
+  covers perspective-ground row bands (near L0 red / far L2 blue with UV at
+  vs_output slots 4–5 behind a fast dummy pair), FS UV-scale levels,
+  two-sample isolation (purple blend), and explicit Lod/Grad.
 
 ### Default texture 0
 
@@ -196,6 +217,7 @@ Isotropic λ from explicit derivatives in the FS (`dUdx = 0.5` → ρ = 4 → λ
 |---------|----------|
 | `test_mipmap_phase1.c` | Extra layout edge cases; intentional `GL_INVALID_*` |
 | `test_mipmap_lod.c` / `test_mipmap_auto.c` | Fast no-link-suite iteration |
+| `test_mipmap_quad.c` | Per-fragment quad auto LOD: perspective bands, FS transforms, per-sample isolation |
 | `test_mipmap_grad_lod.c` | Overlaps suite unit panel |
 | `test_texsize_tex0.c` | Focused name-0 policy |
 | `test_core_profile_mips.c` | Needs `-DPGL_CORE_PROFILE` (whole binary) |
@@ -223,7 +245,14 @@ After changing clear colors or layout, refresh goldens the same way.
 
 - [ ] Alloc not inside `PGL_ERR(...)` argument  
 - [ ] λ ≤ 0 → MAG on auto / Lod / Grad / cube  
-- [ ] Auto UV = first non-FLAT float pair only  
+- [ ] Auto LOD = per-fragment quad derivatives of the actual call args;
+      `mip_uv_per_px` convention scan is fallback only  
+- [ ] Per-call ordinal grids stay independent (no shared LOD slot)  
 - [ ] `textureSize` / `pgl_lod_*` reject 0 in debug  
 - [ ] Cube L0 = 6 faces; chain ×6  
 - [ ] `./run_tests mipmap_unit mipmap_auto_vis mipmap_lod_bands mipmap_grad_vis`
+- [ ] `gcc -std=c99 -I.. test_mipmap_quad.c -lm && ./a.out` (new quad semantics)
+- [ ] Trilinear goldens can shift by ~1/255 at a λ integer boundary when the
+      quad FD replaces the edge-scale λ; refresh
+      `expected_output/texture2D_mip_*_linear*.png` from the new output after
+      confirming the diff is only blend quantization.

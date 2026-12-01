@@ -1,4 +1,48 @@
 
+// Per-fragment automatic LOD via 2x2 screen-quad finite differences.
+//
+// Fragment shaders are native C functions invoked once per pixel, so the
+// library cannot read derivatives of arbitrary coordinate expressions the
+// shader computes before calling texture2D/... .  The triangle filler therefore
+// runs a capture pass over every covered 2x2 quad: the fragment shader is
+// executed for all four lanes and each *automatic* texture call
+// (texture1D/2D/texture_cubemap, never texture*Lod/*Grad) records the exact
+// coordinate arguments it received, keyed by the per-invocation call ordinal.
+// During the real per-fragment run the matching call's coordinates across the
+// four lanes give d/dx and d/dy of the actual sampler coordinates -- including
+// any scaling/offset/other transform done inside the fragment shader.  LOD
+// state is indexed by (lane, call ordinal), so distinct samples in one fragment
+// (different textures or different coordinates) never share or reuse each
+// other's derivative/LOD state.
+//
+// The per-triangle c->mip_uv_per_px heuristic remains as the fallback for
+// points/lines, the raw geometry path and any quad whose capture grid is
+// incomplete (e.g. divergent branches).
+
+#define PGL_QUAD_LOD_MAX_CALLS 16
+
+enum pgl_quad_phase
+{
+	PGL_QUAD_IDLE    = 0, // no quad session (points/lines/raw/direct calls)
+	PGL_QUAD_CAPTURE = 1, // recording pass: texture calls store their args
+	PGL_QUAD_REAL    = 2  // real render pass: texture calls read quad derivatives
+};
+
+typedef struct pgl_quad_lod
+{
+	int phase;            // enum pgl_quad_phase
+	int valid;            // capture records below belong to (cap_qx, cap_qy)
+	int cap_qx, cap_qy;   // aligned quad origin (integer pixel coords)
+	int lane;             // current FS lane: (ly << 1) | lx, lx/ly in {0,1}
+	int call;             // ordinal of the current auto texture call in this FS run
+	int ncalls[4];        // recorded auto calls per capture lane
+
+	GLuint tex[4][PGL_QUAD_LOD_MAX_CALLS];
+	float ax[4][PGL_QUAD_LOD_MAX_CALLS]; // texture1D u / texture2D x / cube dir x
+	float ay[4][PGL_QUAD_LOD_MAX_CALLS]; // texture2D y / cube dir y
+	float az[4][PGL_QUAD_LOD_MAX_CALLS]; // cube dir z (unused by 1D/2D)
+} pgl_quad_lod;
+
 typedef struct glContext
 {
 	mat4 vp_mat;
@@ -44,9 +88,14 @@ typedef struct glContext
 	Vertex_Shader_output vs_output;
 	float fs_input[GL_MAX_VERTEX_OUTPUT_COMPONENTS];
 
-	// Phase 2B: max |ΔUV|/|Δscreen| over triangle edges (UV units per pixel).
+	// Phase 2B fallback: max |ΔUV|/|Δscreen| over triangle edges (UV units per pixel).
 	// texture*D multiplies by texture size to get ρ / λ.  0 => treat as mag (level 0).
+	// The normal filled-triangle auto path uses per-fragment quad derivatives
+	// (c->quad) instead; this value only backs the quad-less/ fallback paths.
 	float mip_uv_per_px;
+
+	// Per-fragment 2x2 quad derivative capture / lookup for automatic texture LOD.
+	pgl_quad_lod quad;
 
 	GLboolean depth_test;
 	GLboolean line_smooth;

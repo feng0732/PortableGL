@@ -1924,16 +1924,25 @@ static float calc_poly_offset(vec3 hp0, vec3 hp1, vec3 hp2)
 #undef SMALLEST_INCR
 }
 
-// Per-triangle constant LOD support (phase 2B): max |Δuv|/|Δxy| over edges.
+// Fallback per-triangle constant LOD scale: max |Δuv|/|Δxy| over edges.
 //
-// UV = the first two consecutive non-FLAT floats in vs_output (a vec2 pair,
-// scanned at even slots to match PGL_SMOOTH2 packing).  Other smooth varyings
-// (normals, eye-space positions, colors, …) must not contribute: taking max
-// over all pairs massively inflates λ when those channels vary more than
-// texcoords (e.g. webgl_lessons/lesson15 — UV + normal + position).
+// The primary automatic LOD for glDraw* filled triangles is now the
+// per-fragment 2x2 quad derivative path in draw_triangle_fill/pgl_quad_*
+// (see c->quad and pgl_quad_lod_2d in gl_glsl.c): it derives derivatives of
+// the exact coordinates passed to each texture2D call, so it needs no vertex
+// attribute layout convention and varies across a perspective ground.
 //
-// Convention: put texcoords as that first non-FLAT float pair when using a
-// *MIPMAP* MIN_FILTER with auto LOD.  texture*Lod is unaffected.
+// This heuristic only backs that path when no quad grid is available (the
+// quad capture pass's own samples, points/lines, pgl_draw_geometry_raw and
+// direct texture2D calls outside a draw), or when a quad grid is incomplete.
+// Its UV = the first two consecutive non-FLAT floats in vs_output (a vec2
+// pair, scanned at even slots to match PGL_SMOOTH2 packing).  Other smooth
+// varyings (normals, eye-space positions, colors, …) must not contribute:
+// taking max over all pairs massively inflates λ when those channels vary
+// more than texcoords (e.g. webgl_lessons/lesson15 — UV + normal + position).
+//
+// For the fallback convention, put texcoords as that first non-FLAT float
+// pair.  texture*Lod / texture*Grad are unaffected by both mechanisms.
 //
 // Cost: once per filled triangle, a few edge sqrts — cheap vs FS work.  No
 // program flag (unlike fragdepth_or_discard) because the savings for untextured
@@ -2005,8 +2014,127 @@ static inline int pgl_same_sign(i64 a, i64 b)
 	return (a > 0 && b > 0) || (a < 0 && b < 0);
 }
 
+// Geometry/interpolation state shared by the real per-pixel loop and the
+// per-fragment 2x2 quad derivative capture pass.
+typedef struct pgl_tri_fill
+{
+	glVertex* v0;
+	glVertex* v1;
+	glVertex* v2;
+
+	int vx0, vy0, vx1, vy1, vx2, vy2;
+	i64 e01_v2, e20_v1, e12_v0;
+
+	float hpz0, hpz1, hpz2; // NDC z (z/w) of the (snapped) triangle vertices
+	float poly_offset;
+	float inv_w0, inv_w1, inv_w2;
+	float perspective[GL_MAX_VERTEX_OUTPUT_COMPONENTS * 3];
+	float* vs_output;
+	unsigned int provoke;
+
+	frag_func fragment_shader;
+	void* uniform;
+} pgl_tri_fill;
+
+// Evaluate barycentric interpolation and fill the fragment inputs/builtins for
+// one pixel center (ix+0.5, iy+0.5).  Valid for any point in the triangle
+// plane (barycentrics extrapolate past the edges), which is what the quad
+// capture uses for helper lanes.  Mirrors the inline setup formerly inside
+// draw_triangle_fill so the real fragments keep identical values.
+static void pgl_tri_setup_pixel(const pgl_tri_fill* tf, int ix, int iy,
+                                float* fs_input, Shader_Builtins* builtins)
+{
+	int px = (ix << PGL_SUBPIXEL_BITS) + (PGL_SUBPIXEL_SCALE / 2);
+	int py = (iy << PGL_SUBPIXEL_BITS) + (PGL_SUBPIXEL_SCALE / 2);
+
+	i64 e01 = pgl_edge_eq(tf->vx0, tf->vy0, tf->vx1, tf->vy1, px, py);
+	i64 e20 = pgl_edge_eq(tf->vx2, tf->vy2, tf->vx0, tf->vy0, px, py);
+	i64 e12 = pgl_edge_eq(tf->vx1, tf->vy1, tf->vx2, tf->vy2, px, py);
+
+	float gamma = (float)((double)e01 / (double)tf->e01_v2);
+	float beta  = (float)((double)e20 / (double)tf->e20_v1);
+	float alpha = (float)((double)e12 / (double)tf->e12_v0);
+
+	// tmp2 is the interpolated 1/w (perspective correction denominator).
+	float tmp2 = alpha * tf->inv_w0 + beta * tf->inv_w1 + gamma * tf->inv_w2;
+
+	float z = alpha * tf->hpz0 + beta * tf->hpz1 + gamma * tf->hpz2;
+	z += tf->poly_offset;
+	z = rsw_mapf(z, -1.0f, 1.0f, c->depth_range_near, c->depth_range_far);
+
+	int n = c->vs_output.size;
+	for (int i = 0; i < n; ++i) {
+		if (c->vs_output.interpolation[i] == PGL_SMOOTH) {
+			float tmp = alpha * tf->perspective[i]
+			          + beta  * tf->perspective[GL_MAX_VERTEX_OUTPUT_COMPONENTS + i]
+			          + gamma * tf->perspective[2 * GL_MAX_VERTEX_OUTPUT_COMPONENTS + i];
+			fs_input[i] = tmp / tmp2;
+		} else if (c->vs_output.interpolation[i] == PGL_NOPERSPECTIVE) {
+			fs_input[i] = alpha * tf->v0->vs_out[i]
+			            + beta  * tf->v1->vs_out[i]
+			            + gamma * tf->v2->vs_out[i];
+		} else { // == PGL_FLAT
+			fs_input[i] = tf->vs_output[tf->provoke * n + i];
+		}
+	}
+
+	// gl_FragCoord.xy is the pixel center (GL default; not pixel_center_integer)
+	SET_V4(builtins->gl_FragCoord, ix + 0.5f, iy + 0.5f, z, tmp2);
+	builtins->discard = GL_FALSE;
+	builtins->gl_FragDepth = z;
+	builtins->gl_InstanceID = c->builtins.gl_InstanceID;
+	builtins->gl_FrontFacing = c->builtins.gl_FrontFacing;
+}
+
+// Capture pass for one aligned 2x2 screen quad at (qx,qy): run the fragment
+// shader for all four lanes.  In PGL_QUAD_CAPTURE mode each automatic texture
+// call records its exact coordinate arguments per lane and per call ordinal
+// (see pgl_quad_record in gl_glsl.c).  Capture colors are discarded; the grid
+// is later turned into screen-space derivatives for the real fragment runs.
+static void pgl_quad_capture(const pgl_tri_fill* tf, int qx, int qy)
+{
+	pgl_quad_lod* q = &c->quad;
+	memset(q, 0, sizeof(*q));
+	q->phase = PGL_QUAD_CAPTURE;
+	q->valid = 1;
+	q->cap_qx = qx;
+	q->cap_qy = qy;
+
+	float cap_fs_input[GL_MAX_VERTEX_OUTPUT_COMPONENTS];
+	Shader_Builtins cap_builtins;
+
+	for (int ly = 0; ly < 2; ++ly) {
+		for (int lx = 0; lx < 2; ++lx) {
+			int lane = (ly << 1) | lx;
+			q->lane = lane;
+			q->call = 0;
+			memset(&cap_builtins, 0, sizeof(cap_builtins));
+			pgl_tri_setup_pixel(tf, qx + lx, qy + ly, cap_fs_input, &cap_builtins);
+			tf->fragment_shader(cap_fs_input, &cap_builtins, tf->uniform);
+			q->ncalls[lane] = q->call;
+		}
+	}
+
+	q->phase = PGL_QUAD_IDLE;
+}
+
+// Make sure the capture grid for the quad containing pixel (ix,iy) exists.
+// The grid is shared by all four real pixels of the quad.
+static void pgl_quad_prepare(const pgl_tri_fill* tf, int ix, int iy)
+{
+	int qx = ix & ~1;
+	int qy = iy & ~1;
+	pgl_quad_lod* q = &c->quad;
+	if (q->valid && q->cap_qx == qx && q->cap_qy == qy)
+		return;
+	pgl_quad_capture(tf, qx, qy);
+}
+
 static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigned int provoke)
 {
+	// No quad session carried in from another draw path.
+	memset(&c->quad, 0, sizeof(c->quad));
+
 	vec4 p0 = v0->screen_space;
 	vec4 p1 = v1->screen_space;
 	vec4 p2 = v2->screen_space;
@@ -2094,7 +2222,7 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 	int ix_max = x_max + 0.5f;
 	int iy_max = y_max + 0.5f;
 
-	float alpha, beta, gamma, tmp, tmp2, z;
+	float alpha, beta, gamma, z;
 	float fs_input[GL_MAX_VERTEX_OUTPUT_COMPONENTS];
 	float perspective[GL_MAX_VERTEX_OUTPUT_COMPONENTS*3];
 	float* vs_output = &c->vs_output.output_buf[0];
@@ -2110,6 +2238,29 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 
 	int fragdepth_or_discard = c->programs.a[c->cur_program].fragdepth_or_discard;
 	Shader_Builtins builtins;
+
+	pgl_tri_fill tf;
+	tf.v0 = v0;
+	tf.v1 = v1;
+	tf.v2 = v2;
+	tf.vx0 = vx0; tf.vy0 = vy0;
+	tf.vx1 = vx1; tf.vy1 = vy1;
+	tf.vx2 = vx2; tf.vy2 = vy2;
+	tf.e01_v2 = e01_v2;
+	tf.e20_v1 = e20_v1;
+	tf.e12_v0 = e12_v0;
+	tf.hpz0 = hp0.z;
+	tf.hpz1 = hp1.z;
+	tf.hpz2 = hp2.z;
+	tf.poly_offset = poly_offset;
+	tf.inv_w0 = inv_w0;
+	tf.inv_w1 = inv_w1;
+	tf.inv_w2 = inv_w2;
+	memcpy(tf.perspective, perspective, sizeof(perspective));
+	tf.vs_output = vs_output;
+	tf.provoke = provoke;
+	tf.fragment_shader = c->programs.a[c->cur_program].fragment_shader;
+	tf.uniform = c->programs.a[c->cur_program].uniform;
 
 	for (int iy = y_min; iy<iy_max; ++iy) {
 		int py = (iy << PGL_SUBPIXEL_BITS) + (PGL_SUBPIXEL_SCALE / 2);
@@ -2135,9 +2286,8 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 					beta  = (float)((double)e20 / (double)e20_v1);
 					alpha = (float)((double)e12 / (double)e12_v0);
 
-					//calculate interpolation here
-					tmp2 = alpha*inv_w0 + beta*inv_w1 + gamma*inv_w2;
-
+					// Barycentric depth for the early depth test; varying
+					// interpolation / gl_FragCoord are set up by pgl_tri_setup_pixel.
 					z = alpha * hp0.z + beta * hp1.z + gamma * hp2.z;
 
 					z += poly_offset;
@@ -2148,30 +2298,22 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 						continue;
 					}
 
-					for (int i=0; i<c->vs_output.size; ++i) {
-						if (c->vs_output.interpolation[i] == PGL_SMOOTH) {
-							tmp = alpha*perspective[i] + beta*perspective[GL_MAX_VERTEX_OUTPUT_COMPONENTS + i] + gamma*perspective[2*GL_MAX_VERTEX_OUTPUT_COMPONENTS + i];
+					// Per-fragment automatic LOD: capture the 2x2 quad's
+					// sampler-coordinate grid first (runs the FS for all four
+					// quad lanes in capture mode), then set up this fragment.
+					pgl_quad_prepare(&tf, ix, iy);
+					pgl_tri_setup_pixel(&tf, ix, iy, fs_input, &builtins);
 
-							fs_input[i] = tmp/tmp2;
-
-						} else if (c->vs_output.interpolation[i] == PGL_NOPERSPECTIVE) {
-							fs_input[i] = alpha * v0->vs_out[i] + beta * v1->vs_out[i] + gamma * v2->vs_out[i];
-						} else { // == PGL_FLAT
-							fs_input[i] = vs_output[provoke*c->vs_output.size + i];
-						}
-					}
-
-					// tmp2 is 1/w interpolated... I now do that everywhere (draw_line, draw_point)
-					// gl_FragCoord.xy is the pixel center (GL default; not pixel_center_integer)
-					SET_V4(builtins.gl_FragCoord, ix + 0.5f, iy + 0.5f, z, tmp2);
-					builtins.discard = GL_FALSE;
-					builtins.gl_FragDepth = z;
-
-					// have to do this here instead of outside the loop because somehow openmp messes it up
-					// TODO probably some way to prevent that but it's just copying an int so no big deal
-					builtins.gl_InstanceID = c->builtins.gl_InstanceID;
+					// Real render pass: auto texture calls resolve their LOD
+					// from the captured quad derivatives for this call ordinal.
+					pgl_quad_lod* q = &c->quad;
+					q->phase = PGL_QUAD_REAL;
+					q->lane = ((iy & 1) << 1) | (ix & 1);
+					q->call = 0;
 
 					c->programs.a[c->cur_program].fragment_shader(fs_input, &builtins, c->programs.a[c->cur_program].uniform);
+
+					q->phase = PGL_QUAD_IDLE;
 					if (!builtins.discard) {
 
 						draw_fragment(&builtins, ix, iy, fragdepth_or_discard);
