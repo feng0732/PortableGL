@@ -454,6 +454,40 @@ static void setup_fs_input(float t, float* v1_out, float* v2_out, float wa, floa
 	c->builtins.discard = GL_FALSE;
 }
 
+// Vertex shader outputs at the clip-space point (1 - t)*v0 + t*v1.
+//
+// Smooth varyings are linear in clip space, which is what makes them
+// perspective correct once the rasterizer divides by the interpolated 1/w.
+// Flat varyings are overwritten from the provoking vertex later.
+//
+// Noperspective varyings are affine in window space, not clip space.  Along
+// this segment the window position is x/w(t), so the window-space parameter of
+// the clip point is t_w = t*w1/((1 - t)*w0 + t*w1).  Sampling at raw clip t
+// would bend the surviving surface at the clip boundary.  Applying the same
+// formula to a segment that already has a clip vertex as an endpoint composes
+// correctly: both parameterizations are monotone on the segment.
+static void pgl_clip_lerp_varyings(float* dst, glVertex* v0, glVertex* v1, float t)
+{
+	float tw = t;
+	int have_tw = 0;
+
+	for (int i = 0; i < c->vs_output.size; ++i) {
+		float u = t;
+		if (c->vs_output.interpolation[i] == PGL_NOPERSPECTIVE) {
+			if (!have_tw) {
+				float w = v0->clip_space.w + (v1->clip_space.w - v0->clip_space.w) * t;
+				// w == 0 means the point is at the eye plane; every primitive
+				// using it is dropped (pgl_append_tri, pgl_emit_line), so keep
+				// the value finite rather than letting inf/NaN spread.
+				tw = (w != 0.0f) ? t * v1->clip_space.w / w : t;
+				have_tw = 1;
+			}
+			u = tw;
+		}
+		dst[i] = v0->vs_out[i] + (v1->vs_out[i] - v0->vs_out[i]) * u;
+	}
+}
+
 /* Line Clipping algorithm from 'Computer Graphics', Principles and
    Practice */
 static inline int clip_line(float denom, float num, float* tmin, float* tmax)
@@ -614,15 +648,14 @@ static void pgl_line_slots(GLenum mode, GLsizei count, GLsizei k, GLsizei* i0, G
 static u32 pgl_line_endpoint(glVertex* v0, glVertex* v1, vec4 p1, vec4 d, float t, GLsizei i0)
 {
 	glVertex* q;
-	int i, slot;
+	int slot;
 	if (t == 0.0f) {
 		PGL_ASSERT(((u32)i0 & PGL_VERT_ARENA) == 0);
 		return (u32)i0;
 	}
 	q = pgl_arena_alloc(2);
 	q->clip_space = add_v4s(p1, scale_v4(d, t));
-	for (i = 0; i < c->vs_output.size; ++i)
-		q->vs_out[i] = v0->vs_out[i] + (v1->vs_out[i] - v0->vs_out[i]) * t;
+	pgl_clip_lerp_varyings(q->vs_out, v0, v1, t);
 	if (q->clip_space.w > 0.0f)
 		q->screen_space = mult_m4_v4(c->vp_mat, q->clip_space);
 	slot = (int)(q - c->clip_arena.verts);
@@ -1711,17 +1744,11 @@ static float (*clip_proc[6])(vec4 *, vec4 *, vec4 *) = {
 
 static inline void update_clip_pt(glVertex *q, glVertex *v0, glVertex *v1, float t)
 {
-	for (int i=0; i<c->vs_output.size; ++i) {
-		// this is correct for both smooth and noperspective because
-		// it's in clip space, pre-perspective divide
-		//
-		// https://www.khronos.org/opengl/wiki/Vertex_Post-Processing#Clipping
-		q->vs_out[i] = v0->vs_out[i] + (v1->vs_out[i] - v0->vs_out[i]) * t;
+	// Smooth (clip-space linear) and noperspective (window-space affine) both
+	// need interpolation here; flat is taken from the provoke vertex later.
+	// https://www.khronos.org/opengl/wiki/Vertex_Post-Processing#Clipping
+	pgl_clip_lerp_varyings(q->vs_out, v0, v1, t);
 
-		//PGL_FLAT should be handled indirectly by the provoke index
-		//nothing to do here unless I change that
-	}
-	
 	q->clip_code = gl_clipcode(q->clip_space);
 	//q->clip_code = gl_clipcode(q->clip_space) & CLIPZ_MASK;
 	if (q->clip_space.w > 0.0f)
