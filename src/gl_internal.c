@@ -1,6 +1,22 @@
 
 static glContext* c;
 
+// Polygon offset is computed by calc_poly_offset and added here to a fragment's
+// window depth (already mapped through glDepthRange), for filled polygons,
+// lines and points alike, so all three share the same push. calc_poly_offset
+// already returns a signed value in window-depth units (negated when the depth
+// range is reversed so a positive factor still moves toward the far plane).
+// The clamp keeps an integer depth format from seeing a negative or >1 value
+// after the bias. When the offset is zero (features disabled, or factor and
+// units both 0) z is returned untouched, so depth test results are bit-for-bit
+// what they were with polygon offset off.
+static inline float apply_poly_offset(float z, float poly_offset)
+{
+	if (poly_offset != 0.0f)
+		z = clamp_01(z + poly_offset);
+	return z;
+}
+
 static vec4 blend_pixel(vec4 src, vec4 dst, int buf);
 static int fragment_processing(int x, int y, float z);
 static void draw_pixel(vec4 cf, int x, int y, float z, int do_frag_processing);
@@ -307,8 +323,8 @@ static void draw_point(glVertex* vert, float poly_offset)
 	float fs_input[GL_MAX_VERTEX_OUTPUT_COMPONENTS];
 
 	vec3 point = v4_to_v3h(vert->screen_space);
-	point.z += poly_offset; // couldn't this put it outside of [-1,1]?
 	point.z = rsw_mapf(point.z, -1.0f, 1.0f, c->depth_range_near, c->depth_range_far);
+	point.z = apply_poly_offset(point.z, poly_offset);
 
 	// TODO necessary for non-perspective?
 	//if (c->depth_clamp)
@@ -1046,7 +1062,7 @@ static void draw_thick_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_ou
 			t = clamp_01(t);
 
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			for (float j=x-half_w; j<x+half_w; ++j) {
@@ -1075,7 +1091,7 @@ static void draw_thick_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_ou
 			t = clamp_01(t);
 
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			for (float j=y-half_w; j<y+half_w; ++j) {
@@ -1104,7 +1120,7 @@ static void draw_thick_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_ou
 			t = clamp_01(t);
 
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			for (float j=y-half_w; j<y+half_w; ++j) {
@@ -1134,7 +1150,7 @@ static void draw_thick_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_ou
 			t = clamp_01(t);
 
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			for (float j=x-half_w; j<x+half_w; ++j) {
@@ -1286,7 +1302,7 @@ static void draw_thick_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_ou
 				t = e / dot_1212;
 
 				z = (1 - t) * z1 + t * z2;
-				z += poly_offset;
+				z = apply_poly_offset(z, poly_offset);
 				if (fragdepth_or_discard || fragment_processing(x, y, z)) {
 					w = (1 - t) * w1 + t * w2;
 
@@ -1374,7 +1390,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 		int ypxl1 = ipart_(yend);
 
 		t = 0.0f;
-		z = z1 + poly_offset;
+		z = apply_poly_offset(z1, poly_offset);
 		w = w1;
 
 		// TODO This is so ugly and repetitive...Should I bother with end points?
@@ -1419,7 +1435,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 		int ypxl2 = ipart_(yend);
 
 		t = 1.0f;
-		z = z2 + poly_offset;
+		z = apply_poly_offset(z2, poly_offset);
 		w = w2;
 
 		x = xpxl2;
@@ -1456,7 +1472,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 			pr.y = intery;
 			t = dot_v2s(sub_v2s(pr, p1), sub_p2p1) / line_length_squared;
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			y = ipart_(intery);
@@ -1515,7 +1531,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 		int xpxl1 = ipart_(xend);
 
 		t = 0.0f;
-		z = z1 + poly_offset;
+		z = apply_poly_offset(z1, poly_offset);
 		w = w1;
 
 		x = xpxl1;
@@ -1556,7 +1572,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 		int xpxl2 = ipart_(xend);
 
 		t = 1.0f;
-		z = z2 + poly_offset;
+		z = apply_poly_offset(z2, poly_offset);
 		w = w2;
 
 		x = xpxl2;
@@ -1593,7 +1609,7 @@ static void draw_aa_line(vec3 hp1, vec3 hp2, float w1, float w2, float* v1_out, 
 			pr.y = y;
 			t = dot_v2s(sub_v2s(pr, p1), sub_p2p1) / line_length_squared;
 			z = (1 - t) * z1 + t * z2;
-			z += poly_offset;
+			z = apply_poly_offset(z, poly_offset);
 			w = (1 - t) * w1 + t * w2;
 
 			x = ipart_(interx);
@@ -1901,27 +1917,72 @@ static void draw_triangle_line(glVertex* v0, glVertex* v1,  glVertex* v2, unsign
 	}
 }
 
-// TODO make macro or inline?
+// Polygon offset value, in normalized window depth units, matching the spec:
+//
+//     offset = sign(far - near) * (m * factor + r * units)
+//
+// The result is added to the fragment's window depth (after the glDepthRange
+// map) by fill, line and point alike, so one call means the same thing for all
+// three.  A positive factor always moves the surface toward the far plane in
+// eye space: glDepthRange reversing near/far flips which way window depth runs,
+// hence the sign() factor, so the push near/away direction survives it.
+//
+// hp0..hp2 are the perspective-divided window coordinates (z still in NDC
+// [-1,1]).  m is the spec's max( |dz/dx|, |dz/dy| ) over the triangle, measured
+// in window depth (after the range map) so it tracks the on-screen slope.  It
+// is taken from the exact depth plane rather than per-edge quotients, so a
+// vertical or horizontal edge (or a vertex-ordering swap) can't divide by zero
+// or change the result.
+//
+// r is the depth buffer resolution: the smallest representable normalized
+// depth increment (1/2^bits for the integer formats, FLT_EPSILON when the FBO
+// depth attachment is float).  Basing the units term on it makes `units = 1`
+// nudge by exactly one depth LSB regardless of format or depth range.
 static float calc_poly_offset(vec3 hp0, vec3 hp1, vec3 hp2)
 {
-	float max_depth_slope = 0;
-	float dzxy[6];
-	dzxy[0] = fabsf((hp1.z - hp0.z)/(hp1.x - hp0.x));
-	dzxy[1] = fabsf((hp1.z - hp0.z)/(hp1.y - hp0.y));
-	dzxy[2] = fabsf((hp2.z - hp1.z)/(hp2.x - hp1.x));
-	dzxy[3] = fabsf((hp2.z - hp1.z)/(hp2.y - hp1.y));
-	dzxy[4] = fabsf((hp0.z - hp2.z)/(hp0.x - hp2.x));
-	dzxy[5] = fabsf((hp0.z - hp2.z)/(hp0.y - hp2.y));
+	float zn = c->depth_range_near;
+	float zf = c->depth_range_far;
+	float z0 = rsw_mapf(hp0.z, -1.0f, 1.0f, zn, zf);
+	float z1 = rsw_mapf(hp1.z, -1.0f, 1.0f, zn, zf);
+	float z2 = rsw_mapf(hp2.z, -1.0f, 1.0f, zn, zf);
 
-	max_depth_slope = dzxy[0];
-	for (int i=1; i<6; ++i) {
-		if (dzxy[i] > max_depth_slope)
-			max_depth_slope = dzxy[i];
+	float depth_resolution;
+#ifdef PGL_NO_DEPTH_NO_STENCIL
+	// No depth storage is ever consulted, so any finite value keeps the math
+	// defined; the result is unused by the rasterizers that stay enabled.
+	depth_resolution = 1.0f / 16777216.0f;
+#else
+	depth_resolution = c->zbuf_float ? FLT_EPSILON
+	                                 : 1.0f / (float)(PGL_MAX_Z + 1);
+#endif
+
+	// Edge vectors in window XY and their depth deltas. The plane's gradient
+	// is independent of which vertex is "first", so any two edges span it.
+	float ax = hp1.x - hp0.x, ay = hp1.y - hp0.y, az = z1 - z0;
+	float bx = hp2.x - hp0.x, by = hp2.y - hp0.y, bz = z2 - z0;
+
+	// Normal of the (x, y, z) plane; its components give the depth gradient.
+	// nz is the signed XY area double-covered by the triangle, so nz == 0
+	// means it is degenerate in XY and rasterizes nothing.
+	float nx = ay * bz - az * by;
+	float ny = az * bx - ax * bz;
+	float nz = ax * by - ay * bx;
+
+	float max_depth_slope = 0.0f;
+	if (nz != 0.0f) {
+		// dz/dx = -nx/nz, dz/dy = -ny/nz. Use max of the two magnitudes, not
+		// the vector norm: that is the spec definition and it does not let a
+		// diagonal gradient inflate the bias by up to sqrt(2).
+		float dzdx = fabsf(nx / nz);
+		float dzdy = fabsf(ny / nz);
+		max_depth_slope = MAX(dzdx, dzdy);
 	}
 
-#define SMALLEST_INCR 0.000001;
-	return max_depth_slope * c->poly_factor + c->poly_units * SMALLEST_INCR;
-#undef SMALLEST_INCR
+	float offset = max_depth_slope * c->poly_factor + c->poly_units * depth_resolution;
+	// Window depth runs the other way when the range is reversed.
+	if (zf < zn)
+		offset = -offset;
+	return offset;
 }
 
 // Per-triangle constant LOD support (phase 2B): max |Δuv|/|Δxy| over edges.
@@ -2139,9 +2200,8 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 					tmp2 = alpha*inv_w0 + beta*inv_w1 + gamma*inv_w2;
 
 					z = alpha * hp0.z + beta * hp1.z + gamma * hp2.z;
-
-					z += poly_offset;
-					z = rsw_mapf(z, -1.0f, 1.0f, c->depth_range_near, c->depth_range_far); //TODO move out (ie can I map hp1.z etc.)?
+					z = rsw_mapf(z, -1.0f, 1.0f, c->depth_range_near, c->depth_range_far);
+					z = apply_poly_offset(z, poly_offset);
 
 					// early testing if shader doesn't use fragdepth or discard
 					if (!fragdepth_or_discard && !fragment_processing(ix, iy, z)) {

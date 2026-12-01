@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <float.h>
 
 // Unfortunately this is not supported in gcc even though
 // it's in the C99+ spec.  Have to use compiler option
