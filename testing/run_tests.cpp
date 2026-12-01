@@ -71,6 +71,7 @@ pgl_test test_suite[] =
 	{ "hello_triangle", hello_triangle, 0 },
 	{ "hello_vao_dsa", hello_vao_dsa, 0 },
 	{ "fill_watertight", fill_watertight, 0 },
+	{ "fill_edge_ownership", fill_edge_ownership, 0 },
 
 	{ "hello_indexing0", hello_indexing, 0 },
 	{ "hello_indexing1", hello_indexing, 1 },

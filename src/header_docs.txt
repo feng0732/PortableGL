@@ -212,8 +212,11 @@ QUICK NOTES:
 
     Fill coverage snaps window XY to 1/256 pixel and uses integer edge
     functions so a sample on a shared edge belongs to exactly one triangle.
-    A sample exactly on an edge is drawn if the opposite vertex is on the
-    same side as (-1, -2.5) (not D3D top-left). Lines and points are unchanged.
+    A sample exactly on an edge is drawn when that edge is a top or left
+    edge of the triangle (top-left fill rule), which is winding- and
+    viewport-independent: the two triangles sharing an edge traverse it in
+    opposite directions, so exactly one of them claims it. Lines and points
+    are unchanged.
 
 
 DOCUMENTATION

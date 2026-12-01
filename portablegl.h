@@ -213,8 +213,11 @@ QUICK NOTES:
 
     Fill coverage snaps window XY to 1/256 pixel and uses integer edge
     functions so a sample on a shared edge belongs to exactly one triangle.
-    A sample exactly on an edge is drawn if the opposite vertex is on the
-    same side as (-1, -2.5) (not D3D top-left). Lines and points are unchanged.
+    A sample exactly on an edge is drawn when that edge is a top or left
+    edge of the triangle (top-left fill rule), which is winding- and
+    viewport-independent: the two triangles sharing an edge traverse it in
+    opposite directions, so exactly one of them claims it. Lines and points
+    are unchanged.
 
 
 DOCUMENTATION
@@ -9473,6 +9476,23 @@ static inline int pgl_same_sign(i64 a, i64 b)
 	return (a > 0 && b > 0) || (a < 0 && b < 0);
 }
 
+// Deterministic shared-edge ownership (top-left rule). A pixel center exactly
+// on an edge is claimed when that edge is a top or left edge of this triangle.
+// On a shared edge the two triangles traverse the edge in opposite directions,
+// so exactly one sees it as top/left: every on-edge sample is owned once, never
+// twice and never dropped. The check uses only the edge's own endpoints, so it
+// stays correct for every winding and viewport position (a fixed sentinel point
+// fails when an edge happens to pass through it, leaving a crack).
+//
+// Edge A->B is the boundary at v[i]->v[(i+1)%3], inside on the side of the
+// opposite vertex. With window Y pointing up:
+//   - horizontal (ay == by): top edge when it goes rightward (ax < bx),
+//   - otherwise: left edge when it goes downward (ay > by).
+static inline int pgl_edge_is_top_left(int ax, int ay, int bx, int by)
+{
+	return (ay == by) ? (ax < bx) : (ay > by);
+}
+
 static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigned int provoke)
 {
 	vec4 p0 = v0->screen_space;
@@ -9515,12 +9535,6 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 	i64 e12_v0 = pgl_edge_eq(vx1, vy1, vx2, vy2, vx0, vy0);
 	if (!e01_v2 || !e20_v1 || !e12_v0)
 		return;
-
-	int svx = pgl_snap_xy(-1.0f);
-	int svy = pgl_snap_xy(-2.5f);
-	i64 e01_s = pgl_edge_eq(vx0, vy0, vx1, vy1, svx, svy);
-	i64 e20_s = pgl_edge_eq(vx2, vy2, vx0, vy0, svx, svy);
-	i64 e12_s = pgl_edge_eq(vx1, vy1, vx2, vy2, svx, svy);
 
 	// Bbox from snapped XY so coverage and the loop agree.
 	float inv_scale = 1.0f / (float)PGL_SUBPIXEL_SCALE;
@@ -9594,11 +9608,14 @@ static void draw_triangle_fill(glVertex* v0, glVertex* v1, glVertex* v2, unsigne
 			if ((e01 == 0 || pgl_same_sign(e01, e01_v2)) &&
 			    (e20 == 0 || pgl_same_sign(e20, e20_v1)) &&
 			    (e12 == 0 || pgl_same_sign(e12, e12_v0))) {
-				// On the edge, draw if the opposite vertex is on the same side as
-				// (-1, -2.5). Deterministic owner for shared edges (e87e324).
-				if ((e12 != 0 || pgl_same_sign(e12_v0, e12_s)) &&
-				    (e20 != 0 || pgl_same_sign(e20_v1, e20_s)) &&
-				    (e01 != 0 || pgl_same_sign(e01_v2, e01_s))) {
+				// A sample exactly on an edge is drawn only when that edge is a
+				// top/left edge of this triangle. The neighbor on the other side of
+				// a shared edge traverses it in reverse, so it sees the edge as
+				// bottom/right and leaves the sample to this triangle: each on-edge
+				// sample is covered exactly once, regardless of winding or viewport.
+				if ((e12 != 0 || pgl_edge_is_top_left(vx1, vy1, vx2, vy2)) &&
+				    (e20 != 0 || pgl_edge_is_top_left(vx2, vy2, vx0, vy0)) &&
+				    (e01 != 0 || pgl_edge_is_top_left(vx0, vy0, vx1, vy1))) {
 					gamma = (float)((double)e01 / (double)e01_v2);
 					beta  = (float)((double)e20 / (double)e20_v1);
 					alpha = (float)((double)e12 / (double)e12_v0);
