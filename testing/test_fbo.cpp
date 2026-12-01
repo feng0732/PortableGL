@@ -1412,3 +1412,224 @@ void test_fbo_clear_buffer(int argc, char** argv, void* data)
 	free(px0);
 	free(px1);
 }
+
+static void fbo_mrt_range_fs(float* fs_input, Shader_Builtins* builtins, void* uniforms)
+{
+	PGL_UNUSED(fs_input);
+	vec4 c = *(vec4*)uniforms;
+	builtins->gl_FragData[0] = c;
+	builtins->gl_FragData[1] = c;
+}
+
+// Left half: U8 attachment (fixed-point, clamped). Right half: float attachment.
+// Top band: green iff the float attachment kept R > 1.
+static void fbo_mrt_range_vis_fs(float* fs_input, Shader_Builtins* builtins, void* uniforms)
+{
+	PGL_UNUSED(fs_input);
+	fbo_mrt_uniforms* u = (fbo_mrt_uniforms*)uniforms;
+	float x = builtins->gl_FragCoord.x;
+	float y = builtins->gl_FragCoord.y;
+	vec4 t = (x < (float)WIDTH * 0.5f) ? texture2D(u->tex0, 0.5f, 0.5f)
+	                                   : texture2D(u->tex1, 0.5f, 0.5f);
+	if (y > (float)HEIGHT * 0.7f && t.x > 1.05f)
+		builtins->gl_FragColor = make_v4(0.f, 1.f, 0.f, 1.f);
+	else
+		builtins->gl_FragColor = make_v4(clamp_01(t.x), t.y, t.z, 1.f);
+}
+
+static void fbo_mrt_range_draw(vec4 color)
+{
+	GLuint prog = pglCreateProgram(fbo_identity_vs, fbo_mrt_range_fs, 0, NULL, GL_FALSE);
+	glUseProgram(prog);
+	pglSetUniform(&color);
+	GLuint vbo;
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	float cover[] = {
+		-1.f, -1.f, 0.f,
+		 3.f, -1.f, 0.f,
+		-1.f,  3.f, 0.f,
+	};
+	glBufferData(GL_ARRAY_BUFFER, sizeof(cover), cover, GL_STATIC_DRAW);
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// Seed one attachment's destination via a GL_ONE/GL_ZERO blend write while
+// masking the other attachment off. Blend write-back applies each attachment's
+// own range rules, so this is exact in every pixel-format build and avoids
+// relying on how glClear encodes the clear color.
+static void fbo_mrt_range_seed(int which, vec4 dst)
+{
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_ADD);
+	glBlendFunc(GL_ONE, GL_ZERO);
+	glColorMaski(which ^ 1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	fbo_mrt_range_draw(dst);
+	glColorMaski(which ^ 1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
+// Per-attachment range semantics are checked format-independently:
+//  - a fixed-point attachment clamps the fragment source to [0,1] before the
+//    blend factors/equation (and on write-back when blending is off), so a
+//    source of 2 and a source of 1 produce identical pixels;
+//  - a float attachment blends the raw source, so 2 and 1 differ.
+// Exact float values are also asserted on the float attachment, which stores
+// raw floats in every build.
+//
+// One MRT draw feeds the same color to a U8 attachment (COLOR0) and an
+// RGBA32F attachment (COLOR1): factors, equations (including GL_MIN/GL_MAX)
+// and write-back must each follow their own attachment's convention.
+void test_fbo_mrt_blend_range(int argc, char** argv, void* data)
+{
+	PGL_UNUSED(argc);
+	PGL_UNUSED(argv);
+	PGL_UNUSED(data);
+
+	const int sz = 8;
+	Color* px = fbo_alloc_texels(sz, sz);
+	GLuint tex0 = fbo_make_color_tex(px, sz, sz);
+
+	GLuint tex1;
+	glGenTextures(1, &tex1);
+	glBindTexture(GL_TEXTURE_2D, tex1);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, sz, sz, 0, GL_RGBA, GL_FLOAT, NULL);
+
+	GLuint fbo;
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex0, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex1, 0);
+	GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+	glDrawBuffers(2, bufs);
+	PGL_EXPECT(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+	           "MRT range FBO complete");
+	glViewport(0, 0, sz, sz);
+
+	const vec4 zero = make_v4(0.f, 0.f, 0.f, 1.f);
+	const vec4 one1 = make_v4(1.f, 0.5f, 0.25f, 1.f);
+	const vec4 two1 = make_v4(2.f, 0.5f, 0.25f, 1.f);
+	vec4 c0a, c1a, c0b, c1b;
+
+	// --- Blend disabled: existing behavior must continue. Fixed clamps the
+	// write, float stores raw. ---
+	fbo_mrt_range_seed(0, zero);
+	fbo_mrt_range_seed(1, zero);
+	glDisable(GL_BLEND);
+	fbo_mrt_range_draw(two1);
+	c0a = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1a = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	fbo_mrt_range_draw(one1);
+	c0b = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1b = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	PGL_EXPECT(fbo_near4(c0a, c0b.x, c0b.y, c0b.z, c0b.w, 1e-4f) &&
+	           !fbo_near4(c0a, 2.f, 0.5f, 0.25f, 1.f, 0.02f),
+	           "fixed no-blend clamps src to attachment range");
+	PGL_EXPECT(fbo_near4(c1a, 2.f, 0.5f, 0.25f, 1.f, 0.001f) &&
+	           fbo_near4(c1b, 1.f, 0.5f, 0.25f, 1.f, 0.001f),
+	           "float no-blend stores raw src");
+
+	// --- GL_MAX: fixed uses clamp(src), float uses raw src. ---
+	fbo_mrt_range_seed(0, zero);
+	fbo_mrt_range_seed(1, zero);
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_MAX);
+	glBlendFunc(GL_ONE, GL_ONE);
+	fbo_mrt_range_draw(two1);
+	c0a = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1a = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	fbo_mrt_range_seed(0, zero);
+	fbo_mrt_range_seed(1, zero);
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_MAX);
+	glBlendFunc(GL_ONE, GL_ONE);
+	fbo_mrt_range_draw(one1);
+	c0b = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1b = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	PGL_EXPECT(fbo_near4(c0a, c0b.x, c0b.y, c0b.z, c0b.w, 1e-4f),
+	           "fixed MAX clamps src before comparing");
+	PGL_EXPECT(fbo_near4(c1a, 2.f, 0.5f, 0.25f, 1.f, 0.001f) &&
+	           fbo_near4(c1b, 1.f, 0.5f, 0.25f, 1.f, 0.001f),
+	           "float MAX keeps raw src");
+
+	// --- GL_FUNC_SUBTRACT (SRC_ALPHA, ONE) over dst 0.5: on the fixed side the
+	// clamped source avoids saturating back to the same value; on the float side
+	// the raw source yields 1.5 vs 0.5. ---
+	{
+		vec4 dst05 = make_v4(0.5f, 0.5f, 0.5f, 0.5f);
+		fbo_mrt_range_seed(0, dst05);
+		fbo_mrt_range_seed(1, dst05);
+	}
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_SUBTRACT);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+	fbo_mrt_range_draw(two1);
+	c0a = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1a = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	{
+		vec4 dst05 = make_v4(0.5f, 0.5f, 0.5f, 0.5f);
+		fbo_mrt_range_seed(0, dst05);
+		fbo_mrt_range_seed(1, dst05);
+	}
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_SUBTRACT);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+	fbo_mrt_range_draw(one1);
+	c0b = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1b = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	PGL_EXPECT(fbo_near4(c0a, c0b.x, c0b.y, c0b.z, c0b.w, 1e-4f),
+	           "fixed SUBTRACT clamps src (2 == 1)");
+	PGL_EXPECT(fabsf(c1a.x - 1.5f) < 0.001f && fabsf(c1b.x - 0.5f) < 0.001f,
+	           "float SUBTRACT keeps raw src (1.5 vs 0.5)");
+
+	// --- Per-attachment color mask still applies and does not leak the other
+	// attachment's range rules. ---
+	{
+		vec4 blue = make_v4(0.f, 0.f, 1.f, 1.f);
+		fbo_mrt_range_seed(0, blue);
+		fbo_mrt_range_seed(1, blue);
+	}
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_ADD);
+	glBlendFunc(GL_ONE, GL_ZERO);
+	glColorMaski(0, GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+	fbo_mrt_range_draw(two1);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDisable(GL_BLEND);
+	c0a = texelFetch2D(tex0, sz / 2, sz / 2, 0);
+	c1a = texelFetch2D(tex1, sz / 2, sz / 2, 0);
+	PGL_EXPECT(fabsf(c0a.y - 0.f) < 0.02f && fabsf(c0a.z - 1.f) < 0.02f,
+	           "fixed mask keeps G/B from dst");
+	PGL_EXPECT(fbo_near4(c1a, 2.f, 0.5f, 0.25f, 1.f, 0.001f), "float mask not leaked");
+
+	// Leave a discriminating result for the default-FB golden: fixed clamps
+	// (orange), float keeps R>1 (green band over the right half).
+	fbo_mrt_range_seed(0, zero);
+	fbo_mrt_range_seed(1, zero);
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_MAX);
+	glBlendFunc(GL_ONE, GL_ONE);
+	fbo_mrt_range_draw(two1);
+	glDisable(GL_BLEND);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glViewport(0, 0, WIDTH, HEIGHT);
+	glClearColor(0.15f, 0.15f, 0.15f, 1.f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	GLuint vis = pglCreateProgram(fbo_identity_vs, fbo_mrt_range_vis_fs, 0, NULL, GL_FALSE);
+	glUseProgram(vis);
+	fbo_mrt_uniforms u = { tex0, tex1 };
+	pglSetUniform(&u);
+	GLuint vbo;
+	glGenBuffers(1, &vbo);
+	glBindBuffer(GL_ARRAY_BUFFER, vbo);
+	glBufferData(GL_ARRAY_BUFFER, sizeof(s_quad_pts), s_quad_pts, GL_STATIC_DRAW);
+	glEnableVertexAttribArray(0);
+	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+	free(px);
+}

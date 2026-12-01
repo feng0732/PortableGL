@@ -34,6 +34,10 @@ Related implementation notes: `scratch/ai_notes/render_to_texture.md` (Phases Aâ
 | `fbo_mip_color` | `test_fbo_mip_color` | 0 | always |
 | `fbo_mrt_split` | `test_fbo_mrt` | 0 | always |
 | `fbo_mrt_single_buffer` | `test_fbo_mrt` | 1 | always |
+| `fbo_blend_i` | `test_fbo_blend_i` | 0 | always |
+| `fbo_colormask_i` | `test_fbo_colormask_i` | 0 | always |
+| `fbo_float_blend` | `test_fbo_float_blend` | 0 | always |
+| `fbo_mrt_blend_range` | `test_fbo_mrt_blend_range` | 0 | always |
 
 ---
 
